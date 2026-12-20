@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       tasks:
-        description: Task names, separated by spaces. A name may hold *. Empty runs the whole dataset.
+        description: Task names, separated by spaces. A name may hold *. all runs the whole dataset.
         default: fix-git
       dataset:
         description: Harbor dataset
@@ -35,7 +35,7 @@ on:
         options: [medium, low, high, xhigh]
         default: medium
       chunk:
-        description: One group of the whole dataset, as i/n (such as 1/4). Leave tasks empty. Empty runs no groups.
+        description: One group of the whole dataset, as i/n (such as 1/4). It takes the place of tasks. Empty runs no groups.
         default: ''
       concurrency:
         description: Tasks at a time (1 to 4)
@@ -72,6 +72,11 @@ jobs:
       - name: Check the inputs
         run: |
           set -eu
+          # The work folder first, so the steps that always run have it
+          # even when an input is refused.
+          W="$RUNNER_TEMP/velvet"
+          mkdir -m 700 "$W"
+          echo "W=$W" >> "$GITHUB_ENV"
           fail() { echo "::error::$1"; exit 1; }
           [[ "$CONCURRENCY" =~ ^[1-4]$ ]] || fail "concurrency must be 1 to 4"
           [[ "$MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "model has a character that is not allowed"
@@ -80,12 +85,8 @@ jobs:
           suffix=
           if [ -n "$CHUNK" ]; then
             [[ "$CHUNK" =~ ^([1-9]|10)/([1-9]|10)$ ]] || fail "chunk must be i/n, such as 1/4, with n up to 10"
-            [ -z "$TASKS" ] || fail "leave tasks empty with chunk: a group is taken from the whole dataset"
             suffix="-c${CHUNK/\//of}"
           fi
-          W="$RUNNER_TEMP/velvet"
-          mkdir -m 700 "$W"
-          echo "W=$W" >> "$GITHUB_ENV"
           echo "RUN_ID=$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}${suffix}" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -127,8 +128,10 @@ jobs:
           tar -xzf "$adapter" -C "$W/adapter"
           tar -xzf "$package" -C "$W/bin" --strip-components=1 --wildcards '*/harness'
           pip install --quiet "harbor==$(jq -r .harbor pin.json)"
-          # The tasks of this run: those named, or one group of the dataset.
+          # The tasks of this run: one group of the dataset, or else those named.
           picked="$TASKS"
+          # GitHub turns an empty input into its default, so the whole dataset is "all".
+          [ "$picked" = all ] && picked=
           if [ -n "$CHUNK" ]; then
             harbor dataset download "$DATASET" -o "$W/dataset" > /dev/null
             picked="$(python3 "$W/adapter/chunk.py" "$W/dataset" "$CHUNK")"
