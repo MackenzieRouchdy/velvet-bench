@@ -1,0 +1,249 @@
+# Runs Velvet on a Harbor benchmark on a GitHub-hosted Linux runner (issue #553).
+#
+# This file lives in the private Velvet repository at
+# integrations/harbor/ci/bench.yml. scripts/ci-upload.sh copies it to the
+# public velvet-bench repository as .github/workflows/bench.yml. Change it
+# there only through that script.
+#
+# The public repository holds no Velvet code. The run downloads the Linux
+# package and the Harbor adapter from ci.velvetcode.dev with a token, checks
+# them against pin.json, runs Harbor, and pushes the results to the private
+# velvet-bench-results repository. The public log shows only counts.
+#
+# Secrets of the public repository:
+#   VELVET_CI_TOKEN      the download token of ci.velvetcode.dev
+#   VELVET_SIGNIN        `harness signin export` output, base64
+#   SECRETS_WRITE_TOKEN  fine-grained token: Secrets read/write on this repository only
+#   RESULTS_TOKEN        fine-grained token: Contents read/write on velvet-bench-results only
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: Task names, separated by spaces. A name may hold *. Empty runs the whole dataset.
+        default: fix-git
+      dataset:
+        description: Harbor dataset
+        default: terminal-bench@2.0
+      model:
+        description: Model
+        default: gpt-6-luna
+      effort:
+        description: Reasoning effort
+        type: choice
+        options: [medium, low, high, xhigh]
+        default: medium
+      concurrency:
+        description: Tasks at a time (1 to 4)
+        default: '1'
+
+# The built-in token can only read this repository.
+permissions:
+  contents: read
+
+# One run at a time: each renewal of the sign-in ends the one before it, so
+# two runs at once would break each other's sign-in. A second run waits.
+concurrency:
+  group: velvet-signin
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CI_URL: https://ci.velvetcode.dev
+      RESULTS_REPO: ${{ github.repository_owner }}/velvet-bench-results
+      # Inputs go through the environment, never straight into a script.
+      TASKS: ${{ inputs.tasks }}
+      DATASET: ${{ inputs.dataset }}
+      MODEL: ${{ inputs.model }}
+      EFFORT: ${{ inputs.effort }}
+      CONCURRENCY: ${{ inputs.concurrency }}
+    steps:
+      - name: Check the inputs
+        run: |
+          set -eu
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$CONCURRENCY" =~ ^[1-4]$ ]] || fail "concurrency must be 1 to 4"
+          [[ "$MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "model has a character that is not allowed"
+          [[ "$DATASET" =~ ^[A-Za-z0-9._@/-]+$ ]] || fail "dataset has a character that is not allowed"
+          [[ "$TASKS" =~ ^[A-Za-z0-9._*\ -]*$ ]] || fail "tasks has a character that is not allowed"
+          W="$RUNNER_TEMP/velvet"
+          mkdir -m 700 "$W"
+          echo "W=$W" >> "$GITHUB_ENV"
+          echo "RUN_ID=$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af > /dev/null
+          df -h / | tail -1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Download Velvet
+        env:
+          VELVET_CI_TOKEN: ${{ secrets.VELVET_CI_TOKEN }}
+        run: |
+          set -eu
+          # Sets $got to the downloaded file.
+          fetch() {
+            local file sha
+            file="$(jq -r ".$1.file" pin.json)"
+            sha="$(jq -r ".$1.sha256" pin.json)"
+            if ! curl -fsS --retry 3 -H "Authorization: Bearer $VELVET_CI_TOKEN" \
+                -o "$W/$file" "$CI_URL/$file"; then
+              echo "::error::Setup failed: the $1 could not be downloaded"; exit 1
+            fi
+            if ! echo "$sha  $W/$file" | sha256sum -c --quiet; then
+              echo "::error::Setup failed: the $1 does not match pin.json"; exit 1
+            fi
+            got="$W/$file"
+          }
+          fetch package; package="$got"
+          fetch adapter; adapter="$got"
+          mkdir "$W/adapter" "$W/bin"
+          tar -xzf "$adapter" -C "$W/adapter"
+          tar -xzf "$package" -C "$W/bin" --strip-components=1 --wildcards '*/harness'
+          pip install --quiet "harbor==$(jq -r .harbor pin.json)"
+          echo "VELVET_PACKAGE=$package" >> "$GITHUB_ENV"
+          echo "Velvet $(jq -r .version pin.json) at commit $(jq -r .commit pin.json)"
+
+      - name: Sign in
+        env:
+          VELVET_SIGNIN: ${{ secrets.VELVET_SIGNIN }}
+        run: |
+          set -eu
+          mkdir -p ~/.velvet && chmod 700 ~/.velvet
+          umask 077
+          printf '%s' "$VELVET_SIGNIN" | base64 -d > ~/.velvet/secrets.json
+          # Hide the tokens themselves too, not only the base64 secret.
+          python3 - <<'EOF'
+          import json, pathlib
+          stored = json.loads(pathlib.Path.home().joinpath('.velvet/secrets.json').read_text())
+          sign_in = json.loads(stored.get('openai.signIn', '{}'))
+          for field in ('accessToken', 'refreshToken', 'idToken'):
+              if sign_in.get(field):
+                  print(f'::add-mask::{sign_in[field]}')
+          EOF
+          cp ~/.velvet/secrets.json "$W/signin-start.json"
+          sha256sum ~/.velvet/secrets.json | cut -d' ' -f1 > "$W/signin-saved"
+          # Renew now if the token is near its end. Exit 3: the sign-in is over.
+          if ! "$W/bin/harness" signin refresh ~/.velvet/secrets.json > /dev/null; then
+            echo "::error::Sign-in lost. Run harness signin export on the Mac and update VELVET_SIGNIN."
+            exit 1
+          fi
+
+      - name: Run Harbor
+        timeout-minutes: 340
+        env:
+          GH_TOKEN: ${{ secrets.SECRETS_WRITE_TOKEN }}
+        run: |
+          set -u
+          A="$W/adapter"
+          # Save each renewed sign-in as soon as it changes, so a run that is
+          # killed halfway still leaves a working one in the secret.
+          python3 "$A/signin_sync.py" watch ~/.velvet/secrets.json \
+            --repo "$GITHUB_REPOSITORY" --secret VELVET_SIGNIN --state "$W/signin-saved" &
+          sync=$!
+          picks=()
+          set -f
+          for task in $TASKS; do picks+=(-i "$task"); done
+          set +f
+          started="$(date -u +%FT%TZ)"
+          PYTHONPATH="$A" VELVET_SECRETS_FILE=~/.velvet/secrets.json \
+            timeout 335m harbor run --yes \
+              --agent velvet_linux_agent:VelvetLinuxAgent \
+              --dataset "$DATASET" --model "$MODEL" --ak "effort=$EFFORT" \
+              --n-concurrent "$CONCURRENCY" "${picks[@]}" \
+              --jobs-dir "$W/jobs" --job-name "$RUN_ID" \
+              > "$W/harbor.log" 2>&1
+          code=$?
+          kill "$sync" 2> /dev/null
+          jq -n --arg started "$started" --arg finished "$(date -u +%FT%TZ)" \
+            --arg tasks "$TASKS" --arg dataset "$DATASET" --arg model "$MODEL" \
+            --arg effort "$EFFORT" --arg concurrency "$CONCURRENCY" --argjson harbor_exit "$code" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --slurpfile pin pin.json \
+            '{run: $run, started: $started, finished: $finished, pin: $pin[0], tasks: $tasks,
+              dataset: $dataset, model: $model, effort: $effort,
+              concurrency: ($concurrency | tonumber), harbor_exit: $harbor_exit}' > "$W/run.json"
+          echo "Harbor ended with exit code $code."
+          [ "$code" -eq 124 ] && echo "::warning::Harbor ran out of time; the run is cut short."
+          exit 0
+
+      - name: Save the sign-in
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.SECRETS_WRITE_TOKEN }}
+        run: |
+          [ -f ~/.velvet/secrets.json ] || exit 0
+          python3 "$W/adapter/signin_sync.py" once ~/.velvet/secrets.json \
+            --repo "$GITHUB_REPOSITORY" --secret VELVET_SIGNIN --state "$W/signin-saved"
+
+      - name: Sum up
+        id: sum
+        if: always()
+        run: |
+          set -u
+          [ -d "$W/jobs" ] || { echo "No results: the run did not start."; exit 0; }
+          mkdir -p "$W/out"
+          cp -R "$W/jobs" "$W/out/jobs"
+          cp "$W/harbor.log" "$W/run.json" pin.json "$W/out/" 2> /dev/null
+          python3 "$W/adapter/summarize.py" "$W/out/jobs" --out "$W/out/summary.md" > "$W/counts.txt"
+          echo "scored=$?" >> "$GITHUB_OUTPUT"
+          # Only counts go to the public log and page.
+          cat "$W/counts.txt"
+          echo "**$(cat "$W/counts.txt")** · full results in the private results repository, folder results/$RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check for credentials
+        id: leaks
+        if: always()
+        env:
+          VELVET_CI_TOKEN: ${{ secrets.VELVET_CI_TOKEN }}
+          SECRETS_WRITE_TOKEN: ${{ secrets.SECRETS_WRITE_TOKEN }}
+          RESULTS_TOKEN: ${{ secrets.RESULTS_TOKEN }}
+        run: |
+          [ -d "$W/out" ] || exit 0
+          python3 "$W/adapter/check_leaks.py" \
+            --secrets "$W/signin-start.json" --secrets ~/.velvet/secrets.json \
+            --env VELVET_CI_TOKEN --env SECRETS_WRITE_TOKEN --env RESULTS_TOKEN \
+            "$W/out"
+
+      - name: Push the results
+        if: always() && steps.leaks.outcome == 'success'
+        env:
+          RESULTS_TOKEN: ${{ secrets.RESULTS_TOKEN }}
+        run: |
+          set -eu
+          [ -d "$W/out" ] || exit 0
+          git config --global user.name velvet-bench
+          git config --global user.email velvet-bench@users.noreply.github.com
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${RESULTS_TOKEN}@github.com/${RESULTS_REPO}.git" "$W/results"
+          mkdir -p "$W/results/results"
+          cp -R "$W/out" "$W/results/results/$RUN_ID"
+          cd "$W/results"
+          git add "results/$RUN_ID"
+          git commit --quiet -m "Results of run $RUN_ID: $(cat "$W/counts.txt")"
+          git push --quiet
+          echo "Results pushed to results/$RUN_ID."
+
+      - name: Mark the run
+        if: always()
+        run: |
+          # Red when a trial ended in an error, or the results were not saved.
+          [ "${{ steps.leaks.outcome }}" = success ] || { echo "::error::Results not published."; exit 1; }
+          [ "${{ steps.sum.outputs.scored }}" = 0 ] || { echo "::error::Some trials ended in an error; see summary.md."; exit 1; }
+
+      - name: Clean up
+        if: always()
+        run: rm -rf ~/.velvet "$RUNNER_TEMP/velvet" ~/.cache/velvet-harbor
