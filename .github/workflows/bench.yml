@@ -240,7 +240,8 @@ jobs:
       - name: Mark the run
         if: always()
         run: |
-          # Red when a trial ended in an error, or the results were not saved.
+          # Red when no task ran, a trial ended in an error, or the results were not saved.
+          [ -d "$W/jobs" ] || { echo "::error::No task ran. See the first failed step."; exit 1; }
           [ "${{ steps.leaks.outcome }}" = success ] || { echo "::error::Results not published."; exit 1; }
           [ "${{ steps.sum.outputs.scored }}" = 0 ] || { echo "::error::Some trials ended in an error; see summary.md."; exit 1; }
 
