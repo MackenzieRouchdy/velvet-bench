@@ -1,7 +1,7 @@
 {
-  "commit": "449cbce",
+  "commit": "c5df656",
   "version": "0.6.0-rc.1",
-  "package": { "file": "velvet-harness-0.6.0-rc.1-449cbce-linux-x64.tar.gz", "sha256": "432d017e879c5d513e598ee13e31b0e4105aa5fddbc0d7efd5a3d50887914868" },
-  "adapter": { "file": "velvet-harbor-adapter-449cbce.tar.gz", "sha256": "f10cff8ee91caf521a9f95eb3e07819ac79e20ee14a31766fdb1a787dd201ae4" },
+  "package": { "file": "velvet-harness-0.6.0-rc.1-c5df656-linux-x64.tar.gz", "sha256": "d78ea10b18198fcf8a325972bb6ebd68a3af79a7c9887810cc11d61e3db8760e" },
+  "adapter": { "file": "velvet-harbor-adapter-c5df656.tar.gz", "sha256": "cb58c55623899481257c9bc09e913280248e73ac143df2bab456fe6516b0fffa" },
   "harbor": "0.27.0"
 }

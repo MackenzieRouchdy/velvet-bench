@@ -34,6 +34,9 @@ on:
         type: choice
         options: [medium, low, high, xhigh]
         default: medium
+      chunk:
+        description: One group of the whole dataset, as i/n (such as 1/4). Leave tasks empty. Empty runs no groups.
+        default: ''
       concurrency:
         description: Tasks at a time (1 to 4)
         default: '1'
@@ -43,10 +46,13 @@ permissions:
   contents: read
 
 # One run at a time: each renewal of the sign-in ends the one before it, so
-# two runs at once would break each other's sign-in. A second run waits.
+# two runs at once would break each other's sign-in. Later runs wait in
+# order (queue: max keeps up to 100 waiting, not only the newest), and each
+# reads the sign-in the run before it saved.
 concurrency:
   group: velvet-signin
   cancel-in-progress: false
+  queue: max
 
 jobs:
   bench:
@@ -61,6 +67,7 @@ jobs:
       MODEL: ${{ inputs.model }}
       EFFORT: ${{ inputs.effort }}
       CONCURRENCY: ${{ inputs.concurrency }}
+      CHUNK: ${{ inputs.chunk }}
     steps:
       - name: Check the inputs
         run: |
@@ -70,10 +77,16 @@ jobs:
           [[ "$MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "model has a character that is not allowed"
           [[ "$DATASET" =~ ^[A-Za-z0-9._@/-]+$ ]] || fail "dataset has a character that is not allowed"
           [[ "$TASKS" =~ ^[A-Za-z0-9._*\ -]*$ ]] || fail "tasks has a character that is not allowed"
+          suffix=
+          if [ -n "$CHUNK" ]; then
+            [[ "$CHUNK" =~ ^([1-9]|10)/([1-9]|10)$ ]] || fail "chunk must be i/n, such as 1/4, with n up to 10"
+            [ -z "$TASKS" ] || fail "leave tasks empty with chunk: a group is taken from the whole dataset"
+            suffix="-c${CHUNK/\//of}"
+          fi
           W="$RUNNER_TEMP/velvet"
           mkdir -m 700 "$W"
           echo "W=$W" >> "$GITHUB_ENV"
-          echo "RUN_ID=$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+          echo "RUN_ID=$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}${suffix}" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -114,6 +127,15 @@ jobs:
           tar -xzf "$adapter" -C "$W/adapter"
           tar -xzf "$package" -C "$W/bin" --strip-components=1 --wildcards '*/harness'
           pip install --quiet "harbor==$(jq -r .harbor pin.json)"
+          # The tasks of this run: those named, or one group of the dataset.
+          picked="$TASKS"
+          if [ -n "$CHUNK" ]; then
+            harbor dataset download "$DATASET" -o "$W/dataset" > /dev/null
+            picked="$(python3 "$W/adapter/chunk.py" "$W/dataset" "$CHUNK")"
+            rm -rf "$W/dataset"
+            echo "Group $CHUNK: $(wc -w <<< "$picked") tasks"
+          fi
+          echo "PICKED=$picked" >> "$GITHUB_ENV"
           echo "VELVET_PACKAGE=$package" >> "$GITHUB_ENV"
           echo "Velvet $(jq -r .version pin.json) at commit $(jq -r .commit pin.json)"
 
@@ -156,7 +178,7 @@ jobs:
           sync=$!
           picks=()
           set -f
-          for task in $TASKS; do picks+=(-i "$task"); done
+          for task in $PICKED; do picks+=(-i "$task"); done
           set +f
           started="$(date -u +%FT%TZ)"
           PYTHONPATH="$A" VELVET_SECRETS_FILE=~/.velvet/secrets.json \
@@ -169,11 +191,11 @@ jobs:
           code=$?
           kill "$sync" 2> /dev/null
           jq -n --arg started "$started" --arg finished "$(date -u +%FT%TZ)" \
-            --arg tasks "$TASKS" --arg dataset "$DATASET" --arg model "$MODEL" \
+            --arg tasks "$PICKED" --arg chunk "$CHUNK" --arg dataset "$DATASET" --arg model "$MODEL" \
             --arg effort "$EFFORT" --arg concurrency "$CONCURRENCY" --argjson harbor_exit "$code" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --slurpfile pin pin.json \
-            '{run: $run, started: $started, finished: $finished, pin: $pin[0], tasks: $tasks,
+            '{run: $run, started: $started, finished: $finished, pin: $pin[0], tasks: $tasks, chunk: $chunk,
               dataset: $dataset, model: $model, effort: $effort,
               concurrency: ($concurrency | tonumber), harbor_exit: $harbor_exit}' > "$W/run.json"
           echo "Harbor ended with exit code $code."
