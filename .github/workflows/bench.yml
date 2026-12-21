@@ -37,6 +37,9 @@ on:
       chunk:
         description: One group of the whole dataset, as i/n (such as 1/4). It takes the place of tasks. Empty runs no groups.
         default: ''
+      exclude:
+        description: Task names to leave out, separated by spaces. A name may hold *. Works with tasks and chunk; the groups stay the same.
+        default: ''
       concurrency:
         description: Tasks at a time (1 to 4)
         default: '1'
@@ -68,6 +71,7 @@ jobs:
       EFFORT: ${{ inputs.effort }}
       CONCURRENCY: ${{ inputs.concurrency }}
       CHUNK: ${{ inputs.chunk }}
+      EXCLUDE: ${{ inputs.exclude }}
     steps:
       - name: Check the inputs
         run: |
@@ -82,6 +86,7 @@ jobs:
           [[ "$MODEL" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "model has a character that is not allowed"
           [[ "$DATASET" =~ ^[A-Za-z0-9._@/-]+$ ]] || fail "dataset has a character that is not allowed"
           [[ "$TASKS" =~ ^[A-Za-z0-9._*\ -]*$ ]] || fail "tasks has a character that is not allowed"
+          [[ "$EXCLUDE" =~ ^[A-Za-z0-9._*\ -]*$ ]] || fail "exclude has a character that is not allowed"
           suffix=
           if [ -n "$CHUNK" ]; then
             [[ "$CHUNK" =~ ^([1-9]|10)/([1-9]|10)$ ]] || fail "chunk must be i/n, such as 1/4, with n up to 10"
@@ -182,6 +187,7 @@ jobs:
           picks=()
           set -f
           for task in $PICKED; do picks+=(-i "$task"); done
+          for task in $EXCLUDE; do picks+=(-x "$task"); done
           set +f
           started="$(date -u +%FT%TZ)"
           PYTHONPATH="$A" VELVET_SECRETS_FILE=~/.velvet/secrets.json \
@@ -194,11 +200,11 @@ jobs:
           code=$?
           kill "$sync" 2> /dev/null
           jq -n --arg started "$started" --arg finished "$(date -u +%FT%TZ)" \
-            --arg tasks "$PICKED" --arg chunk "$CHUNK" --arg dataset "$DATASET" --arg model "$MODEL" \
+            --arg tasks "$PICKED" --arg chunk "$CHUNK" --arg exclude "$EXCLUDE" --arg dataset "$DATASET" --arg model "$MODEL" \
             --arg effort "$EFFORT" --arg concurrency "$CONCURRENCY" --argjson harbor_exit "$code" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --slurpfile pin pin.json \
-            '{run: $run, started: $started, finished: $finished, pin: $pin[0], tasks: $tasks, chunk: $chunk,
+            '{run: $run, started: $started, finished: $finished, pin: $pin[0], tasks: $tasks, chunk: $chunk, exclude: $exclude,
               dataset: $dataset, model: $model, effort: $effort,
               concurrency: ($concurrency | tonumber), harbor_exit: $harbor_exit}' > "$W/run.json"
           echo "Harbor ended with exit code $code."
